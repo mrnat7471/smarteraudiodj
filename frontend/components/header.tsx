@@ -1,0 +1,2 @@
+export function Header({eyebrow,title,description,action}:{eyebrow:string,title:string,description:string,action?:React.ReactNode}){return <header className="mb-7 flex flex-wrap items-end justify-between gap-4"><div><div className="label text-cyan">{eyebrow}</div><h1 className="mt-1 text-3xl font-bold tracking-tight">{title}</h1><p className="mt-2 max-w-2xl text-sm text-slate-400">{description}</p></div>{action}</header>}
+

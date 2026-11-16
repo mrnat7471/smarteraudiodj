@@ -1,0 +1,191 @@
+name: smarteraudiodj
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-smarter_audiodj}
+      MYSQL_USER: ${MYSQL_USER:-smarter}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
+    volumes: [mysql_data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command: redis-server --appendonly yes
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      RUN_MIGRATIONS: "1"
+      SEED_DEMO: "1"
+    ports: ["127.0.0.1:8001:8000"]
+    volumes:
+      - media:/app/media
+      - playout_state:/app/playout-state
+      - azuracast_station_data:/azuracast/stations:ro
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8000/api/system/health/]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  celery_worker:
+    build: ./backend
+    command: celery -A config worker -l INFO --concurrency=2
+    env_file: .env
+    volumes:
+      - media:/app/media
+      - playout_state:/app/playout-state
+      - azuracast_station_data:/azuracast/stations:ro
+    depends_on:
+      backend: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  celery_beat:
+    build: ./backend
+    command: celery -A config beat -l INFO --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    env_file: .env
+    volumes:
+      - media:/app/media
+      - playout_state:/app/playout-state
+      - azuracast_station_data:/azuracast/stations:ro
+    depends_on:
+      backend: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8001/api}
+      NEXT_PUBLIC_STREAM_URL: ${NEXT_PUBLIC_STREAM_URL:-http://localhost:8000/radio.mp3}
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      backend: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:3000]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  azuracast:
+    # Broadcast server: stations, Icecast mounts, live DJs and the media
+    # library. Our engine feeds its AutoDJ slot through the plugin in
+    # ./azuracast-plugin (see README "AzuraCast").
+    image: ghcr.io/azuracast/azuracast:${AZURACAST_VERSION:-stable}
+    environment:
+      APPLICATION_ENV: production
+      AZURACAST_HTTP_PORT: ${AZURACAST_HTTP_PORT:-8090}
+      AZURACAST_HTTPS_PORT: ${AZURACAST_HTTPS_PORT:-8443}
+      AZURACAST_SFTP_PORT: ${AZURACAST_SFTP_PORT:-2022}
+      AUTO_ASSIGN_PORT_MIN: 8000
+      AUTO_ASSIGN_PORT_MAX: 8010
+      MYSQL_PASSWORD: ${AZURACAST_DB_PASSWORD:-azur4c457}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      AZURACAST_PLUGIN_MODE: "true"
+      # Read by ./azuracast-plugin/events.php
+      SMARTER_FEED_PASSWORD: ${SMARTER_FEED_PASSWORD:?Set SMARTER_FEED_PASSWORD in .env}
+      SMARTER_FEED_PORT: ${SMARTER_FEED_PORT:-8095}
+      SMARTER_FEED_MOUNT: ${SMARTER_FEED_MOUNT:-smarteraudiodj}
+      SMARTER_STATIONS: ${SMARTER_STATIONS:-}
+      SMARTER_API_URL: http://backend:8000
+      SMARTER_API_TOKEN: ${LIQUIDSOAP_CALLBACK_TOKEN}
+      SMARTER_SSO_SECRET: ${SMARTER_SSO_SECRET:?Set SMARTER_SSO_SECRET in .env}
+      SMARTER_DASHBOARD_URL: ${SMARTER_DASHBOARD_URL:-http://localhost:3000}
+      SMARTER_SSO_STATION: ${AZURACAST_STATION:-}
+    ports:
+      - "127.0.0.1:${AZURACAST_HTTP_PORT:-8090}:${AZURACAST_HTTP_PORT:-8090}"
+      - "127.0.0.1:${AZURACAST_HTTPS_PORT:-8443}:${AZURACAST_HTTPS_PORT:-8443}"
+      - "127.0.0.1:${AZURACAST_SFTP_PORT:-2022}:${AZURACAST_SFTP_PORT:-2022}"
+      # First station: listeners on 8000, live DJs on 8005/8006. (8001 is
+      # the SMARTERaudiodj API, so the range is not published wholesale.)
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8005:8005"
+      - "127.0.0.1:8006:8006"
+    volumes:
+      - azuracast_station_data:/var/azuracast/stations
+      - azuracast_backups:/var/azuracast/backups
+      - azuracast_db_data:/var/lib/mysql
+      - azuracast_uploads:/var/azuracast/storage/uploads
+      - azuracast_sftpgo:/var/azuracast/storage/sftpgo
+      - azuracast_acme:/var/azuracast/storage/acme
+      - ./azuracast-plugin:/var/azuracast/www/plugins/smarteraudiodj:ro
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    logging:
+      options: {max-size: "1m", max-file: "5"}
+    restart: unless-stopped
+
+  liquidsoap:
+    build: ./liquidsoap
+    env_file: .env
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+      AZURACAST_HOST: azuracast
+    volumes:
+      - media:/app/media:ro
+      - playout_state:/app/playout-state
+      - azuracast_station_data:/azuracast/stations:ro
+    depends_on:
+      backend: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, "printf 'uptime\n' | nc -w 2 localhost 1234 | grep -q ."]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Renders mix previews with the live engine's transitions.liq, separate
+  # from the live engine (see liquidsoap/preview_server.py).
+  mixpreview:
+    build: ./liquidsoap
+    env_file: .env
+    entrypoint: ["python3", "/app/preview_server.py"]
+    volumes:
+      - media:/app/media
+      - azuracast_station_data:/azuracast/stations:ro
+    restart: unless-stopped
+
+  phpmyadmin:
+    image: phpmyadmin:5.2-apache
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      UPLOAD_LIMIT: 128M
+    ports: ["127.0.0.1:${PHPMYADMIN_PORT:-8080}:80"]
+    depends_on:
+      mysql: {condition: service_healthy}
+    restart: unless-stopped
+
+volumes:
+  mysql_data:
+  redis_data:
+  media:
+  playout_state:
+  azuracast_station_data:
+  azuracast_backups:
+  azuracast_db_data:
+  azuracast_uploads:
+  azuracast_sftpgo:
+  azuracast_acme:
